@@ -175,6 +175,21 @@ def _download_lora_ref(ref, token):
     civarchive.com reuses Civitai's model/version IDs, so a civarchive
     page URL resolves to a Civitai download with the endpoint token.
     """
+    if ref.startswith("civitai-version:") or ref.startswith("civitai-model:"):
+        kind, _, value = ref.partition(":")
+        if kind == "civitai-model":
+            try:
+                value = str(_civitai_latest_version_id(value, token))
+            except Exception:
+                pass  # the value may be a version ID; try it directly
+        dest = os.path.join(LORA_CACHE_DIR, f"civitai_{value}.safetensors")
+        _download(
+            f"https://civitai.com/api/download/models/{value}",
+            dest,
+            1_000_000,
+            token=token,
+        )
+        return dest
     version_id = None
     m = re.search(r"modelVersionId=(\d+)", ref) or re.search(
         r"civitai\.com/api/download/models/(\d+)", ref
@@ -220,14 +235,24 @@ def _parse_lora_specs(inp):
                 entry = {"id": entry}
             if not isinstance(entry, dict):
                 continue
-            ref = str(entry.get("id") or entry.get("url") or "").strip()
+            ref = str(
+                entry.get("id") or entry.get("url") or entry.get("lora_id") or ""
+            ).strip()
+            version = entry.get("civitai_version_id") or entry.get("version_id")
+            model = entry.get("civitai_model_id")
+            if version:
+                ref = f"civitai-version:{version}"
+            elif model and not ref:
+                ref = f"civitai-model:{model}"
             if not ref:
                 continue
-            scale = _float_or(entry.get("scale"), 1.0)
+            scale = _float_or(entry.get("scale", entry.get("lora_scale")), 1.0)
             items.append(
                 {
                     "ref": ref,
-                    "file": str(entry.get("file") or "").strip(),
+                    "file": str(
+                        entry.get("file") or entry.get("lora_file") or ""
+                    ).strip(),
                     "scale": max(0.0, min(2.0, scale)),
                 }
             )
