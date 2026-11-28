@@ -17,6 +17,13 @@ Accepts the app job payload:
     lora_id: optional HF repo id of a LoRA (e.g. "user/my-lora"),
     lora_file: optional weight file name inside the LoRA repo,
     lora_scale: optional float (default 1.0, clamped 0.0-2.0),
+    loras: optional list (max 4) of {"id", "file", "scale"} entries that
+           supersedes the lora_* fields when present. "id" may be an HF
+           repo id, a civarchive.com / civitai.com model page URL (with
+           or without ?modelVersionId=), a bare Civitai version ID, or a
+           direct .safetensors URL. Civitai downloads use the endpoint
+           environment variable CIVITAI_API_TOKEN and are cached under
+           LORA_CACHE_DIR (default /tmp/loras) for the worker's life.
     ... (mode / nsfw / strength / guidance_scale are accepted and ignored)
   }
 Returns {"image": base64 PNG} or {"error": "..."}.
@@ -24,8 +31,13 @@ Returns {"image": base64 PNG} or {"error": "..."}.
 
 import base64
 import io
+import json
 import os
+import re
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import torch
 from PIL import Image
@@ -37,8 +49,15 @@ DEFAULT_STEPS = 40
 DEFAULT_TRUE_CFG_SCALE = 4.0
 
 _pipe = None
-_lora_key = None    # (lora_id, lora_file) currently loaded, or None
-_lora_scale = None  # scale currently applied for _lora_key
+_adapters = {}                  # lora spec key -> adapter name (loaded)
+_lora_state = {"applied": None, "seq": 0}  # (names, scales) last set
+
+LORA_CACHE_DIR = os.environ.get("LORA_CACHE_DIR", "/tmp/loras")
+
+_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
 
 
 def _vram_gb() -> float:
@@ -75,29 +94,212 @@ def load_pipe():
     return _pipe
 
 
-def ensure_lora(pipe, lora_id, lora_file, scale):
-    """Load / unload / rescale the LoRA adapter to match the job request."""
-    global _lora_key, _lora_scale
-    wanted = (lora_id, lora_file) if lora_id else None
-    if wanted != _lora_key:
-        if _lora_key is not None:
+def _fetch_to_file(url, dest, headers):
+    tmp = dest + ".part"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+    return tmp
+
+
+def _download(url, dest, min_bytes, token=""):
+    if os.path.exists(dest) and os.path.getsize(dest) >= min_bytes:
+        return
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    # Civitai sits behind Cloudflare, which rejects the default
+    # Python-urllib user agent with 403, so always send a browser UA.
+    # For the token, try the Authorization header first and fall back
+    # to the ?token= query parameter Civitai also accepts.
+    attempts = []
+    if token:
+        attempts.append((url, {"User-Agent": _UA, "Authorization": f"Bearer {token}"}))
+        sep = "&" if "?" in url else "?"
+        attempts.append((f"{url}{sep}token={token}", {"User-Agent": _UA}))
+    else:
+        attempts.append((url, {"User-Agent": _UA}))
+
+    last_error = None
+    for attempt_url, headers in attempts:
+        try:
+            tmp = _fetch_to_file(attempt_url, dest, headers)
+            size = os.path.getsize(tmp)
+            if size < min_bytes:
+                os.remove(tmp)
+                raise RuntimeError(
+                    f"Download too small ({size} bytes) for {os.path.basename(dest)}"
+                )
+            os.rename(tmp, dest)
+            print(f"[lora] downloaded {dest} ({size} bytes)", flush=True)
+            return
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            last_error = f"HTTP {exc.code} for {os.path.basename(dest)}: {body}"
+            print(f"[lora] download attempt failed: {last_error}", flush=True)
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            print(f"[lora] download attempt failed: {last_error}", flush=True)
+    raise RuntimeError(
+        f"All download attempts failed for {os.path.basename(dest)}. "
+        f"Last error: {last_error}. "
+        "For Civitai LoRAs, check the CIVITAI_API_TOKEN endpoint env var."
+    )
+
+
+def _civitai_latest_version_id(model_id, token):
+    headers = {"User-Agent": _UA}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"https://civitai.com/api/v1/models/{model_id}", headers=headers
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    versions = data.get("modelVersions") or []
+    if not versions:
+        raise RuntimeError(f"Civitai model {model_id} has no downloadable versions")
+    return int(versions[0]["id"])
+
+
+def _download_lora_ref(ref, token):
+    """If ref points to Civitai/civarchive or a direct file URL, download
+    it and return the local path. HF repo ids return None.
+
+    civarchive.com reuses Civitai's model/version IDs, so a civarchive
+    page URL resolves to a Civitai download with the endpoint token.
+    """
+    version_id = None
+    m = re.search(r"modelVersionId=(\d+)", ref) or re.search(
+        r"civitai\.com/api/download/models/(\d+)", ref
+    )
+    if m is not None:
+        version_id = m.group(1)
+    elif ref.isdigit():
+        version_id = ref
+    else:
+        m = re.search(r"/models/(\d+)", ref)
+        if m is not None and ("civitai" in ref or "civarchive" in ref):
+            version_id = str(_civitai_latest_version_id(m.group(1), token))
+    if version_id is not None:
+        dest = os.path.join(LORA_CACHE_DIR, f"civitai_{version_id}.safetensors")
+        _download(
+            f"https://civitai.com/api/download/models/{version_id}",
+            dest,
+            1_000_000,
+            token=token,
+        )
+        return dest
+    if ref.startswith("http"):
+        filename = os.path.basename(urllib.parse.urlparse(ref).path)
+        if not filename.endswith(".safetensors"):
+            raise ValueError(
+                f"Direct LoRA URL must point to a .safetensors file: {ref}"
+            )
+        filename = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
+        dest = os.path.join(LORA_CACHE_DIR, filename)
+        _download(ref, dest, 1_000_000, token=token if "civitai" in ref else "")
+        return dest
+    return None
+
+
+def _parse_lora_specs(inp):
+    """Normalize the payload into [(spec_key, scale), ...] where
+    spec_key is ("hf", repo_id, file) or ("file", local_path)."""
+    raw = inp.get("loras")
+    items = []
+    if isinstance(raw, list) and raw:
+        for entry in raw[:4]:
+            if isinstance(entry, str):
+                entry = {"id": entry}
+            if not isinstance(entry, dict):
+                continue
+            ref = str(entry.get("id") or entry.get("url") or "").strip()
+            if not ref:
+                continue
+            scale = _float_or(entry.get("scale"), 1.0)
+            items.append(
+                {
+                    "ref": ref,
+                    "file": str(entry.get("file") or "").strip(),
+                    "scale": max(0.0, min(2.0, scale)),
+                }
+            )
+    # The legacy lora_* fields (used by the app's Lightning preset) are
+    # appended after any `loras` entries, so a preset and user LoRAs can
+    # be combined; the preset then applies last.
+    legacy_ref = (inp.get("lora_id") or "").strip()
+    if legacy_ref:
+        legacy_file = (inp.get("lora_file") or "").strip()
+        if not any(
+            it["ref"] == legacy_ref and it["file"] == legacy_file for it in items
+        ):
+            scale = _float_or(inp.get("lora_scale"), 1.0)
+            items.append(
+                {
+                    "ref": legacy_ref,
+                    "file": legacy_file,
+                    "scale": max(0.0, min(2.0, scale)),
+                }
+            )
+    items = items[:4]
+    token = os.environ.get("CIVITAI_API_TOKEN", "")
+    specs = []
+    for item in items:
+        local = _download_lora_ref(item["ref"], token)
+        if local:
+            specs.append((("file", local), item["scale"]))
+        else:
+            specs.append((("hf", item["ref"], item["file"]), item["scale"]))
+    return specs
+
+
+def ensure_loras(pipe, specs):
+    """Load / unload / rescale the LoRA adapter set to match the job."""
+    desired = [key for key, _ in specs]
+    stale = [name for key, name in _adapters.items() if key not in desired]
+    if stale:
+        try:
+            pipe.delete_adapters(stale)
+            for key in [k for k, n in _adapters.items() if n in stale]:
+                del _adapters[key]
+        except Exception:
             pipe.unload_lora_weights()
-            _lora_key = None
-            _lora_scale = None
-            print("[lora] unloaded", flush=True)
-        if wanted is not None:
-            kwargs = {"adapter_name": "lora"}
-            if lora_file:
-                kwargs["weight_name"] = lora_file
-            pipe.load_lora_weights(lora_id, **kwargs)
-            _lora_key = wanted
-            _lora_scale = None
-            print(f"[lora] loaded {lora_id} ({lora_file or 'default file'})",
-                  flush=True)
-    if _lora_key is not None and _lora_scale != scale:
-        pipe.set_adapters(["lora"], adapter_weights=[scale])
-        _lora_scale = scale
-        print(f"[lora] scale set to {scale}", flush=True)
+            _adapters.clear()
+        _lora_state["applied"] = None
+        print(f"[lora] unloaded {stale}", flush=True)
+    for key, _scale in specs:
+        if key in _adapters:
+            continue
+        name = f"lora_{_lora_state['seq']}"
+        _lora_state["seq"] += 1
+        if key[0] == "hf":
+            kwargs = {"adapter_name": name}
+            if key[2]:
+                kwargs["weight_name"] = key[2]
+            pipe.load_lora_weights(key[1], **kwargs)
+        else:
+            pipe.load_lora_weights(key[1], adapter_name=name)
+        _adapters[key] = name
+        print(f"[lora] loaded {key} as {name}", flush=True)
+    if specs:
+        names = [_adapters[key] for key, _ in specs]
+        scales = [scale for _, scale in specs]
+        if _lora_state["applied"] != (tuple(names), tuple(scales)):
+            pipe.set_adapters(names, adapter_weights=scales)
+            _lora_state["applied"] = (tuple(names), tuple(scales))
+            print(f"[lora] active: {list(zip(names, scales))}", flush=True)
+    elif _lora_state["applied"] is not None:
+        pipe.unload_lora_weights()
+        _adapters.clear()
+        _lora_state["applied"] = None
+        print("[lora] all unloaded", flush=True)
 
 
 def _decode_image(data: str) -> Image.Image:
@@ -153,22 +355,19 @@ def handler(job):
 
         pipe = load_pipe()
 
-        # LoRA: match the adapter state to this job's request.
-        lora_id = (inp.get("lora_id") or "").strip() or None
-        lora_file = (inp.get("lora_file") or "").strip() or None
-        lora_scale = _float_or(inp.get("lora_scale"), 1.0)
-        lora_scale = max(0.0, min(lora_scale, 2.0))
+        # LoRAs: download any Civitai/URL refs, then match the loaded
+        # adapter set to this job's request.
         try:
-            ensure_lora(pipe, lora_id, lora_file, lora_scale)
+            specs = _parse_lora_specs(inp)
+            ensure_loras(pipe, specs)
         except Exception:
             # Never leave a half-loaded adapter behind.
-            global _lora_key, _lora_scale
             try:
                 pipe.unload_lora_weights()
             except Exception:
                 pass
-            _lora_key = None
-            _lora_scale = None
+            _adapters.clear()
+            _lora_state["applied"] = None
             raise
 
         # Images: source first, then up to 2 reference images.
