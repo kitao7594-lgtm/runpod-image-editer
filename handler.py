@@ -160,8 +160,14 @@ def _civitai_latest_version_id(model_id, token):
     req = urllib.request.Request(
         f"https://civitai.com/api/v1/models/{model_id}", headers=headers
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"Civitai model {model_id} was not found (HTTP {exc.code}); "
+            "it may have been deleted from Civitai"
+        ) from exc
     versions = data.get("modelVersions") or []
     if not versions:
         raise RuntimeError(f"Civitai model {model_id} has no downloadable versions")
@@ -175,6 +181,17 @@ def _download_lora_ref(ref, token):
     civarchive.com reuses Civitai's model/version IDs, so a civarchive
     page URL resolves to a Civitai download with the endpoint token.
     """
+    # civarchive also lists platform mirrors (SeaArt, CivitasBay, ...)
+    # whose IDs are not Civitai IDs; those files cannot be fetched
+    # through Civitai. Fail loudly instead of guessing an ID.
+    m = re.search(r"civarchive\.com/([a-z]+)/models/", ref)
+    if m is not None:
+        raise ValueError(
+            f"This civarchive URL is the {m.group(1)} platform version, "
+            "which has no Civitai ID and cannot be downloaded automatically. "
+            "Use the model's civitai.com page URL (or its "
+            "civarchive.com/models/<numeric id> page) instead."
+        )
     if ref.startswith("civitai-version:") or ref.startswith("civitai-model:"):
         kind, _, value = ref.partition(":")
         if kind == "civitai-model":
@@ -199,7 +216,7 @@ def _download_lora_ref(ref, token):
     elif ref.isdigit():
         version_id = ref
     else:
-        m = re.search(r"/models/(\d+)", ref)
+        m = re.search(r"/models/(\d+)(?:[/?#]|$)", ref)
         if m is not None and ("civitai" in ref or "civarchive" in ref):
             version_id = str(_civitai_latest_version_id(m.group(1), token))
     if version_id is not None:
